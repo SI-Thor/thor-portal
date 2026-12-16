@@ -46,6 +46,7 @@ SERVICES = [
     ("gen3d-hunyuan", "Hunyuan3D-2.1 photo→3D", 8215, "/health"),
     ("gen3d-triposg", "TripoSG photo→3D", 8216, "/health"),
     ("ollama", "Ollama chat models", 11434, "/api/tags"),
+    ("agent", "Thor Agent — Forge", 8230, "/health"),
 ]
 
 CSS = """
@@ -85,7 +86,7 @@ def page(title, active, body):
         for key, href, label in [
             ("home", "/", "Home"), ("image", "/image", "Images"), ("video", "/video", "Video"),
             ("chat", "/chat", "Chat"), ("perception", "/perception", "Perception"),
-            ("3d", "/3d", "3D Foundry"), ("freefall", "/freefall", "Freefall"), ("display", "/display", "Display"),
+            ("3d", "/3d", "3D Foundry"), ("agent", "/agent", "Agent"), ("freefall", "/freefall", "Freefall"), ("display", "/display", "Display"),
         ])
     return HTMLResponse(f"""<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>{title} — Thor</title>
@@ -1649,3 +1650,181 @@ document.addEventListener("click",()=>next());
 @app.get("/display")
 async def display_page():
     return HTMLResponse(DISPLAY_HTML)
+
+
+# ---------------------------------------------------------------- thor agent
+AGENT = "http://127.0.0.1:8230"
+
+@app.get("/api/agent/backends")
+async def agent_backends():
+    r = await client.get(f"{AGENT}/api/backends", timeout=10)
+    return r.json()
+
+@app.get("/api/agent/sessions")
+async def agent_sessions():
+    r = await client.get(f"{AGENT}/api/sessions", timeout=10)
+    return r.json()
+
+@app.post("/api/agent/sessions")
+async def agent_new_session(payload: dict):
+    r = await client.post(f"{AGENT}/api/sessions", json=payload, timeout=10)
+    return r.json()
+
+@app.get("/api/agent/sessions/{sid}")
+async def agent_get_session(sid: str):
+    r = await client.get(f"{AGENT}/api/sessions/{sid}", timeout=10)
+    return JSONResponse(r.json(), status_code=r.status_code)
+
+@app.patch("/api/agent/sessions/{sid}")
+async def agent_patch_session(sid: str, payload: dict):
+    r = await client.patch(f"{AGENT}/api/sessions/{sid}", json=payload, timeout=10)
+    return r.json()
+
+@app.get("/api/agent/projects")
+async def agent_projects():
+    r = await client.get(f"{AGENT}/api/projects", timeout=10)
+    return r.json()
+
+@app.post("/api/agent/sessions/{sid}/attach")
+async def agent_attach(sid: str, image: UploadFile = File(...)):
+    raw = await image.read()
+    r = await client.post(f"{AGENT}/api/sessions/{sid}/attach",
+                          files={"image": (image.filename or "image.png", raw)}, timeout=30)
+    return r.json()
+
+@app.post("/api/agent/sessions/{sid}/messages")
+async def agent_message(sid: str, payload: dict):
+    async def gen():
+        async with client.stream("POST", f"{AGENT}/api/sessions/{sid}/messages",
+                                 json=payload, timeout=httpx.Timeout(1800.0, connect=10.0)) as r:
+            async for chunk in r.aiter_bytes():
+                yield chunk
+    return StreamingResponse(gen(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+@app.get("/media/agent/{sid}/{name}")
+async def media_agent(sid: str, name: str):
+    r = await client.get(f"{AGENT}/media/{sid}/{name}", timeout=30)
+    if r.status_code != 200:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    return StreamingResponse(iter([r.content]),
+                             media_type=r.headers.get("content-type", "application/octet-stream"))
+
+@app.get("/agent")
+async def agent_page():
+    body = """
+<div class="card">
+<h2>Forge — the Thor's resident agent</h2>
+<p class="mut">A session agent with the Thor's whole toolbox: images, video, 3D, code, model downloads, ZCode delegation, Freefall. It remembers your projects across sessions. Talk to it like a crew member — ask it to make things.</p>
+<div class="row">
+<div><label>Session</label><select id="sess"></select></div>
+<div><label>Project</label><select id="proj"></select></div>
+<div><label>Brain</label><select id="backend"></select></div>
+</div>
+<div class="row">
+<div><button class="ghost" id="newsess" type="button">New session</button></div>
+<div><button class="ghost" id="rename" type="button">Rename session</button></div>
+</div>
+<div id="log" class="chatlog" style="margin-top:14px"></div>
+<div id="status" class="mut"></div>
+<label>Message</label>
+<textarea id="msg" placeholder="e.g. Make me a picture of a red troller at dawn, then turn it into a 3D model"></textarea>
+<label>Attach an image (optional)</label>
+<input type="file" id="attach" accept="image/*">
+<button id="go" type="button">Send</button>
+</div>
+<div class="card"><h2>How to use</h2>
+<p class="mut">Forge chains tools on its own: image → 3D → judge → animate → code to analyze the result. Tell it facts about a project ("the boat project is called Aurora") and it remembers them in later sessions. Downloads from Hugging Face are hash-verified; anything over 25 GB asks your confirm first. Freefall Drive asks for a per-task consent tick. Code runs in a sandboxed workspace on the Thor.</p>
+<h3>For laptops &amp; agents</h3>
+<pre>Agent API:  http://thor.local:8230
+POST /api/sessions {"title":"...","project":"..."}
+POST /api/sessions/{id}/messages {"text":"..."}  (SSE stream)
+Local brain: Qwen3-Coder-30B :8001 · Vision: Qwen3-VL-30B :8002</pre></div>
+<script>
+let sid=null, lastUserText="";
+const log=document.getElementById('log'), st=document.getElementById('status');
+function esc(s){return (s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;")}
+function addMsg(role,text){const d=document.createElement('div');d.className='msg '+(role=='user'?'u':'a');d.textContent=text;log.appendChild(d);d.scrollIntoView({behavior:'smooth',block:'end'});return d}
+function addCard(c){
+ const d=document.createElement('div');d.className='msg a';let h='';
+ if(c.kind=='image'&&c.url)h=`<div class="mut">${esc(c.caption||'')}</div><img class="out" src="${c.url}">`;
+ else if(c.kind=='video'&&c.url)h=`<div class="mut">${esc(c.caption||'')}</div><video class="out" src="${c.url}" controls loop muted playsinline></video>`;
+ else if(c.kind=='model3d')h=`<div class="mut">${esc(c.caption||'3D model')}</div>${c.preview_url?`<img class="out" src="${c.preview_url}">`:''}${c.glb_url?`<p><a href="${c.glb_url}">Download GLB${c.glb_file?' ('+esc(c.glb_file)+')':''}</a></p>`:''}`;
+ else if(c.kind=='code')h=`<div class="mut">${esc(c.caption||'')}</div>${c.code?`<pre>${esc(c.code)}</pre>`:''}<pre>${esc(c.body||'')}</pre>`;
+ else if(c.kind=='error')h=`<div class="bad">${esc(c.caption||'error')}</div><pre>${esc(c.body||'')}</pre>`;
+ else if(c.kind=='consent_request')h=`<div class="mut">Freefall Drive needs your consent for this task:</div><p>${esc(c.body||'')}</p><label><input type="checkbox" class="consent"> Allow Drive for this task</label><button type="button" class="consentgo">Allow &amp; run</button>`;
+ else if(c.kind=='confirm_download')h=`<div class="mut">${esc(c.caption||'')}</div><p>${esc(c.body||'')}</p><button type="button" class="dlgo">Confirm download</button>`;
+ else h=`<div class="mut">${esc(c.caption||'')}</div><pre>${esc(c.body||'')}</pre>`;
+ d.innerHTML=h;log.appendChild(d);
+ const cg=d.querySelector('.consentgo');if(cg)cg.onclick=()=>{if(d.querySelector('.consent').checked)send(lastUserText,true);else alert('Tick the consent box first')};
+ const dg=d.querySelector('.dlgo');if(dg)dg.onclick=()=>send('Yes — confirm the large download and proceed with confirm_large=true.',false);
+ d.scrollIntoView({behavior:'smooth',block:'end'});
+}
+async function loadSessions(){
+ const d=await (await fetch('/api/agent/sessions')).json();
+ const sel=document.getElementById('sess');sel.innerHTML='';
+ d.sessions.forEach(s=>{const o=document.createElement('option');o.value=s.id;o.textContent=s.title+' · '+s.project;sel.appendChild(o)});
+ if(!sid&&d.sessions.length)sid=d.sessions[0].id;
+ if(sid)sel.value=sid;
+}
+async function loadProjects(){
+ const d=await (await fetch('/api/agent/projects')).json();
+ const sel=document.getElementById('proj');sel.innerHTML='';
+ d.projects.forEach(p=>{const o=document.createElement('option');o.value=p;o.textContent=p;sel.appendChild(o)});
+ const np=document.createElement('option');np.value='__new';np.textContent='+ new project…';sel.appendChild(np);
+}
+async function loadBackends(){
+ const d=await (await fetch('/api/agent/backends')).json();
+ const sel=document.getElementById('backend');sel.innerHTML='';
+ d.backends.forEach(b=>{const o=document.createElement('option');o.value=b.id;o.textContent=b.label+(b.available?'':' (not keyed yet)');o.disabled=!b.available;sel.appendChild(o)});
+}
+async function openSession(id){
+ sid=id;log.innerHTML='';
+ const d=await (await fetch('/api/agent/sessions/'+id)).json();
+ if(d.session){document.getElementById('proj').value=d.session.project;document.getElementById('backend').value=d.session.backend}
+ (d.messages||[]).forEach(m=>{addMsg(m.role,m.content);(m.cards||[]).forEach(addCard)});
+ if(!(d.messages||[]).length)addMsg('assistant','Forge here, on the Thor. What are we making?');
+}
+async function send(text,consent){
+ if(!sid)return;
+ lastUserText=text;addMsg('user',text);st.innerHTML='<span class="spin">Forge is working…</span>';
+ let attach=null;
+ const f=document.getElementById('attach').files[0];
+ if(f){const fd=new FormData();fd.append('image',f);const ad=await (await fetch(`/api/agent/sessions/${sid}/attach`,{method:'POST',body:fd})).json();attach=ad.file;document.getElementById('attach').value=''}
+ const backend=document.getElementById('backend').value;
+ const r=await fetch(`/api/agent/sessions/${sid}/messages`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text,backend,drive_consent:!!consent,attach})});
+ const reader=r.body.getReader();const dec=new TextDecoder();let buf='';
+ while(true){const {done,value}=await reader.read();if(done)break;buf+=dec.decode(value,{stream:true});
+  let i;while((i=buf.indexOf('\n\n'))>=0){const line=buf.slice(0,i);buf=buf.slice(i+2);
+   if(!line.startsWith('data:'))continue;const ev=JSON.parse(line.slice(5));
+   if(ev.type=='progress')st.textContent=ev.text;
+   else if(ev.type=='tool_call')st.textContent='Using '+ev.name+'…';
+   else if(ev.type=='tool_result')addCard(ev.card);
+   else if(ev.type=='text')addMsg('assistant',ev.content);
+   else if(ev.type=='error')addMsg('assistant','Error: '+ev.error);
+  }}
+ st.textContent='';loadSessions();
+}
+document.getElementById('go').onclick=()=>{const t=document.getElementById('msg').value.trim();if(!t)return;document.getElementById('msg').value='';send(t,false)};
+document.getElementById('sess').onchange=e=>openSession(e.target.value);
+document.getElementById('newsess').onclick=async()=>{
+ let proj=document.getElementById('proj').value;
+ if(proj=='__new'){proj=prompt('Project name:','general')||'general'}
+ const d=await (await fetch('/api/agent/sessions',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title:'Session '+(new Date()).toLocaleTimeString(),project:proj,backend:document.getElementById('backend').value})})).json();
+ await loadSessions();await loadProjects();openSession(d.id);
+};
+document.getElementById('rename').onclick=async()=>{
+ const t=prompt('Session title:');if(!t)return;
+ await fetch('/api/agent/sessions/'+sid,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({title:t})});
+ loadSessions();
+};
+document.getElementById('proj').onchange=async e=>{
+ if(e.target.value=='__new')return;
+ await fetch('/api/agent/sessions/'+sid,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({project:e.target.value})});
+};
+(async()=>{await loadBackends();await loadProjects();await loadSessions();
+ if(!sid){const d=await (await fetch('/api/agent/sessions',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title:'First session',project:'general'})})).json();sid=d.id;await loadSessions()}
+ openSession(sid);})();
+</script>
+"""
+    return page("Agent", "agent", body)
