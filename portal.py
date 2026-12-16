@@ -1795,7 +1795,7 @@ async function send(text,consent){
  const r=await fetch(`/api/agent/sessions/${sid}/messages`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text,backend,drive_consent:!!consent,attach})});
  const reader=r.body.getReader();const dec=new TextDecoder();let buf='';
  while(true){const {done,value}=await reader.read();if(done)break;buf+=dec.decode(value,{stream:true});
-  let i;while((i=buf.indexOf('\n\n'))>=0){const line=buf.slice(0,i);buf=buf.slice(i+2);
+  let i;while((i=buf.indexOf(String.fromCharCode(10,10)))>=0){const line=buf.slice(0,i);buf=buf.slice(i+2);
    if(!line.startsWith('data:'))continue;const ev=JSON.parse(line.slice(5));
    if(ev.type=='progress')st.textContent=ev.text;
    else if(ev.type=='tool_call')st.textContent='Using '+ev.name+'…';
