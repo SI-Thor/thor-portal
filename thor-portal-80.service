@@ -1,0 +1,14 @@
+[Unit]
+Description=Thor Portal port-80 redirect to :8100
+After=network-online.target
+
+[Service]
+Type=simple
+User=caseydigennaro
+ExecStart=/home/caseydigennaro/thor-portal/.venv/bin/python /home/caseydigennaro/thor-portal/redirect80.py
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

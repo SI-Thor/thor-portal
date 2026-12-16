@@ -1,0 +1,15 @@
+[Unit]
+Description=Thor Portal - LAN front door for Thor model services
+After=network-online.target
+
+[Service]
+Type=simple
+User=caseydigennaro
+WorkingDirectory=/home/caseydigennaro/thor-portal
+ExecStart=/home/caseydigennaro/thor-portal/.venv/bin/python -m uvicorn portal:app --host 0.0.0.0 --port 8100
+Restart=on-failure
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
