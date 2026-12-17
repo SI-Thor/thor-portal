@@ -15,7 +15,7 @@ import uuid
 from pathlib import Path
 
 import httpx
-from fastapi import FastAPI, File, Form, UploadFile
+from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 
 HOME = Path.home()
@@ -84,9 +84,11 @@ def page(title, active, body):
     nav = "".join(
         f'<a href="{href}" class="{"on" if key == active else ""}">{label}</a>'
         for key, href, label in [
-            ("home", "/", "Home"), ("image", "/image", "Images"), ("video", "/video", "Video"),
-            ("chat", "/chat", "Chat"), ("perception", "/perception", "Perception"),
-            ("3d", "/3d", "3D Foundry"), ("agent", "/agent", "Agent"), ("freefall", "/freefall", "Freefall"), ("display", "/display", "Display"),
+            ("prompt", "/", "Prompt"), ("iterate", "/iterate", "Iterate"), ("showcase", "/showcase", "Showcase"),
+            ("agent", "/agent", "Agent"), ("image", "/image", "Images"),
+            ("video", "/video", "Video"), ("chat", "/chat", "Chat"), ("perception", "/perception", "Perception"),
+            ("3d", "/3d", "3D"), ("freefall", "/freefall", "Freefall"), ("display", "/display", "Display"),
+            ("status", "/status", "Status"),
         ])
     return HTMLResponse(f"""<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>{title} — Thor</title>
@@ -95,24 +97,43 @@ def page(title, active, body):
 <main>{body}</main></body></html>""")
 
 _probe_cache = {"t": 0, "data": None}
+_probe_lock = asyncio.Lock()
 
 async def probe_services():
     if time.time() - _probe_cache["t"] < 8 and _probe_cache["data"]:
         return _probe_cache["data"]
-    out = []
-    async def one(sid, name, port, path):
-        try:
-            r = await client.get(f"http://127.0.0.1:{port}{path}", timeout=3)
-            up = r.status_code == 200
-        except Exception:
-            up = False
-        return {"id": sid, "name": name, "port": port, "up": up,
-                "url": f"http://thor.local:{port}", "ip_url": f"http://{LAN_IP}:{port}"}
-    out = await asyncio.gather(*(one(*s) for s in SERVICES))
-    _probe_cache.update(t=time.time(), data=out)
-    return out
+    async with _probe_lock:
+        if time.time() - _probe_cache["t"] < 8 and _probe_cache["data"]:
+            return _probe_cache["data"]
+        async def one(sid, name, port, path):
+            try:
+                r = await client.get(f"http://127.0.0.1:{port}{path}", timeout=1.5)
+                up = r.status_code == 200
+            except Exception:
+                up = False
+            return {"id": sid, "name": name, "port": port, "up": up,
+                    "url": f"http://thor.local:{port}", "ip_url": f"http://{LAN_IP}:{port}"}
+        out = await asyncio.gather(*(one(*s) for s in SERVICES))
+        _probe_cache.update(t=time.time(), data=out)
+        return out
+
+_stats_cache = {"t": 0.0, "data": None}
 
 def thor_stats():
+    if _stats_cache["data"] is not None and time.time() - _stats_cache["t"] < 5:
+        return _stats_cache["data"]
+    stats = _thor_stats_compute()
+    _stats_cache.update(t=time.time(), data=stats)
+    return stats
+
+async def thor_stats_async():
+    # nvidia-smi subprocess must never block the event loop (2026-12-17 incident:
+    # /api/status took 11 s under CPU saturation and phone browsers timed out).
+    if _stats_cache["data"] is not None and time.time() - _stats_cache["t"] < 5:
+        return _stats_cache["data"]
+    return await asyncio.to_thread(thor_stats)
+
+def _thor_stats_compute():
     stats = {}
     try:
         mem = {}
@@ -120,6 +141,7 @@ def thor_stats():
             k, v = line.split(":", 1)
             mem[k] = int(v.split()[0]) // 1024
         stats["ram_used_gb"] = round((mem["MemTotal"] - mem["MemAvailable"]) / 1024, 1)
+        stats["ram_available_gb"] = round(mem["MemAvailable"] / 1024, 1)
         stats["ram_total_gb"] = round(mem["MemTotal"] / 1024, 1)
     except Exception:
         pass
@@ -130,7 +152,7 @@ def thor_stats():
         pass
     try:
         g = subprocess.run(["nvidia-smi", "--query-gpu=utilization.gpu,temperature.gpu",
-                            "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=5)
+                            "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=2)
         util, temp = g.stdout.strip().split(",")
         stats["gpu_util"] = int(util); stats["gpu_temp"] = int(temp)
     except Exception:
@@ -139,20 +161,20 @@ def thor_stats():
 
 @app.get("/api/status")
 async def api_status():
-    return {"services": await probe_services(), "thor": thor_stats(),
+    return {"services": await probe_services(), "thor": await thor_stats_async(),
             "lan": {"name": "thor.local", "ip": LAN_IP}}
 
-@app.get("/")
+@app.get("/status")
 async def home():
     svcs = await probe_services()
-    st = thor_stats()
+    st = await thor_stats_async()
     rows = "".join(
         f'<div><span class="dot" style="background:{"var(--ok)" if s["up"] else "var(--bad)"}"></span>'
         f'<b>{s["name"]}</b> <span class="mut">:{s["port"]}</span> '
         f'<a href="{s["url"]}">open</a></div>' for s in svcs)
     stat_line = " · ".join(x for x in [
         f'GPU {st.get("gpu_util", "?")}% · {st.get("gpu_temp", "?")}°C' if "gpu_util" in st else "",
-        f'RAM {st.get("ram_used_gb", "?")}/{st.get("ram_total_gb", "?")} GB' if "ram_used_gb" in st else "",
+        f'RAM {st.get("ram_used_gb", "?")}/{st.get("ram_total_gb", "?")} GB ({st.get("ram_available_gb", "?")} available)' if "ram_used_gb" in st else "",
         f'{st.get("disk_free_gb", "?")} GB free' if "disk_free_gb" in st else ""] if x)
     body = f"""
 <div class="card"><div class="addr">thor.local</div>
@@ -173,7 +195,8 @@ If <code>thor.local</code> does not resolve, use <code>http://{LAN_IP}</code>.</
 requests to the right service, so your phone only ever talks to one address. Generation runs
 on the Thor's GPU; your device just sends prompts and shows results. First request to a cold
 model takes longer while it loads (video ~70 s); after that it stays warm.</p></div>"""
-    return page("Home", "home", body)
+    body += reach_card()
+    return page("Status", "status", body)
 
 # ---------- images (ComfyUI) ----------
 
@@ -1054,7 +1077,7 @@ def _night_status():
 
 
 def _machine_stats():
-    s = thor_stats()
+    s = _thor_stats_compute()
     try:
         g = subprocess.run(["nvidia-smi", "--query-gpu=power.draw,power.limit,clocks.sm",
                             "--format=csv,noheader,nounits"],
@@ -1125,8 +1148,8 @@ async def _freefall_summary():
 
 @app.get("/api/display/manifest")
 async def display_manifest():
-    return {"images": _display_images(), "videos": _display_videos(),
-            "models3d": _display_models3d(), "night": _night_status(),
+    return {"images": await asyncio.to_thread(_display_images, ), "videos": await asyncio.to_thread(_display_videos),
+            "models3d": await asyncio.to_thread(_display_models3d), "night": await asyncio.to_thread(_night_status),
             "freefall": await _freefall_summary(),
             "ambient": {"last_gen_s": _dstate["last_gen_s"],
                         "last_gen_file": _dstate["last_gen_file"],
@@ -1138,7 +1161,7 @@ async def display_manifest():
 
 @app.get("/api/display/machine")
 async def display_machine():
-    return {"thor": _machine_stats(), "services": await _service_latencies(),
+    return {"thor": await asyncio.to_thread(_machine_stats), "services": await _service_latencies(),
             "coder_tok_s": await _coder_tok_s(), "judge_ms": await _judge_ms(),
             "last_image_gen_s": _dstate["last_gen_s"], "night": _night_status(),
             "ts": int(time.time())}
@@ -1354,6 +1377,9 @@ async def _display_loop():
                 _dstate["overnight_videos"] = 0
                 _dsave()
             await _ambient_poll()
+            if time.time() - _last_interactive_ts < 900:
+                _dstate["low_since"] = None
+                continue
             util = await _gpu_util()
             idle = await _queues_idle()
             now = time.time()
@@ -1400,13 +1426,13 @@ async def _workspace_guard():
             if running == _dstate["drive_was_running"]:
                 continue
             _dstate["drive_was_running"] = running
-            win = _xdo("search", "--name", "Tonight on the Thor")
+            win = await asyncio.to_thread(_xdo, "search", "--name", "Tonight on the Thor")
             if not win:
                 continue
             if running:
-                _xdo("set_desktop", "0")
+                await asyncio.to_thread(_xdo, "set_desktop", "0")
             else:
-                _xdo("set_desktop", "1")
+                await asyncio.to_thread(_xdo, "set_desktop", "1")
         except Exception:
             pass
 
@@ -1650,6 +1676,1198 @@ document.addEventListener("click",()=>next());
 @app.get("/display")
 async def display_page():
     return HTMLResponse(DISPLAY_HTML)
+
+
+# ---------- unified prompt portal ----------
+
+import sqlite3
+
+VLM = "http://127.0.0.1:8002"
+TAILNET_IP = "100.110.175.36"
+TAILNET_PORT = 18100
+QR_DIR = Path(__file__).parent / "qr"
+HIST_DB = Path(__file__).parent / "prompt-history.db"
+HEAVY_MIN_AVAIL_GB = 40.0
+
+def _hist_db():
+    conn = sqlite3.connect(HIST_DB)
+    conn.execute("""CREATE TABLE IF NOT EXISTS history(
+        id TEXT PRIMARY KEY, ts REAL, model TEXT, prompt TEXT, params TEXT,
+        kind TEXT, status TEXT, result TEXT, seconds REAL)""")
+    return conn
+
+def _hist_add(jid, model, prompt, params, kind):
+    try:
+        c = _hist_db()
+        c.execute("INSERT OR REPLACE INTO history VALUES (?,?,?,?,?,?,?,?,?)",
+                  (jid, time.time(), model, prompt, json.dumps(params), kind, "running", None, None))
+        c.commit(); c.close()
+    except Exception:
+        pass
+
+def _hist_finish(jid, status, result, seconds):
+    try:
+        c = _hist_db()
+        c.execute("UPDATE history SET status=?, result=?, seconds=? WHERE id=?",
+                  (status, json.dumps(result) if result is not None else None, seconds, jid))
+        c.commit(); c.close()
+    except Exception:
+        pass
+
+def _mem_available_gb():
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) / 1048576.0
+    except Exception:
+        pass
+    return None
+
+async def _gen3d_idle(base):
+    try:
+        r = await client.get(f"{base}/health", timeout=5)
+        d = r.json()
+        return d.get("queued", 1) == 0
+    except Exception:
+        return False
+
+async def _budget_prepare(job, heavy_kind):
+    """Shared GPU memory budget. Wan2.2's move-to-GPU stalls for many minutes
+    when unified memory is pressured/fragmented (observed twice), so video and
+    Hunyuan-paint get a higher floor: free ComfyUI first, then stop idle 3D
+    services (restarted after the job) until the floor is met."""
+    paint = job["model"] == "3d:hunyuan-paint"
+    # Paint's own load+bake eats ~60 GB RSS; a 55 GB floor left it paging at
+    # 5 GB available (2026-12-17 retest). Paint gets 75 GB and always evicts
+    # a resident Wan2.2.
+    floor = 75.0 if paint else (55.0 if heavy_kind == "video" else HEAVY_MIN_AVAIL_GB)
+    avail = _mem_available_gb()
+    if avail is None:
+        return "memory check unavailable"
+    job["mem_avail_gb"] = round(avail, 1)
+    if avail >= floor:
+        return f"memory budget ok ({avail:.0f} GB available, floor {floor:.0f})"
+    notes = []
+    job["status_text"] = f"freeing ComfyUI models ({avail:.0f} GB < {floor:.0f} GB floor)"
+    try:
+        await client.post(f"{COMFY}/free", json={"unload_models": True, "free_memory": True}, timeout=15)
+    except Exception:
+        pass
+    await asyncio.sleep(2)
+    avail = _mem_available_gb() or avail
+    notes.append(f"freed ComfyUI → {avail:.0f} GB")
+    stopped = []
+    if avail < floor:
+        try:
+            ps = (await client.get(f"{OLLAMA}/api/ps", timeout=5)).json()
+            for m in ps.get("models", []):
+                await client.post(f"{OLLAMA}/api/generate",
+                                  json={"model": m["name"], "keep_alive": 0}, timeout=20)
+            await asyncio.sleep(2)
+            avail = _mem_available_gb() or avail
+            notes.append(f"unloaded Ollama models → {avail:.0f} GB")
+        except Exception:
+            pass
+    if avail < floor:
+        for unit, base in (("gen3d-triposg", GEN3D_T), ("gen3d-hunyuan", GEN3D_H)):
+            if job["model"].startswith("3d:") and unit.endswith(job["model"].split(":")[1].split("-")[0]):
+                continue
+            if await _gen3d_idle(base):
+                job["status_text"] = f"stopping idle {unit} to make room ({avail:.0f} GB < {floor:.0f})"
+                proc = await asyncio.create_subprocess_exec(
+                    "sudo", "systemctl", "stop", unit,
+                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                await proc.wait()
+                stopped.append(unit)
+                await asyncio.sleep(2)
+                avail = _mem_available_gb() or avail
+                notes.append(f"stopped {unit} → {avail:.0f} GB")
+                if avail >= floor:
+                    break
+    if (heavy_kind != "video" and avail < floor) or paint:
+        try:
+            vh = (await client.get(f"{VIDEO}/health", timeout=5)).json()
+            if vh.get("loaded") and vh.get("queued", 1) == 0:
+                job["status_text"] = f"evicting resident Wan2.2 ({avail:.0f} GB < {floor:.0f})"
+                proc = await asyncio.create_subprocess_exec(
+                    "sudo", "systemctl", "restart", "video-studio",
+                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                await proc.wait()
+                await asyncio.sleep(3)
+                avail = _mem_available_gb() or avail
+                notes.append(f"evicted Wan2.2 → {avail:.0f} GB")
+        except Exception:
+            pass
+    job["_stopped_units"] = stopped
+    job["mem_avail_gb"] = round(avail, 1)
+    return "; ".join(notes) + f" (floor {floor:.0f} GB)"
+
+async def _budget_restore(job):
+    for unit in job.get("_stopped_units") or []:
+        proc = await asyncio.create_subprocess_exec(
+            "sudo", "systemctl", "start", unit,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+        await proc.wait()
+
+_heavy_lock = asyncio.Lock()
+_heavy_queue = []  # job ids waiting, for position display
+_prompt_jobs = {}
+
+# Two-class heavy-job priority (Casey interactive priority, 2026-12-17):
+# interactive jobs (a person at the portal) always run ahead of background
+# jobs (playtest, ambient display, agent batch). Background callers mark
+# themselves with header X-Thor-Job-Class: background. A running job is
+# never preempted; ordering applies to the queue.
+_heavy_waiters: list[dict] = []
+_heavy_seq = 0
+_heavy_running = False
+_last_interactive_ts = 0.0
+
+async def _heavy_acquire(job):
+    global _heavy_seq, _heavy_running
+    _heavy_seq += 1
+    entry = {"job_id": job["id"], "cls": job.get("cls", "interactive"),
+             "seq": _heavy_seq, "event": asyncio.Event()}
+    _heavy_waiters.append(entry)
+    _heavy_queue.append(job["id"])
+    while True:
+        ordered = sorted(_heavy_waiters,
+                         key=lambda e: (0 if e["cls"] == "interactive" else 1, e["seq"]))
+        for i, e in enumerate(ordered):
+            if e["job_id"] in _prompt_jobs:
+                _prompt_jobs[e["job_id"]]["queue_pos"] = i + (1 if _heavy_running else 0)
+        if not _heavy_running and ordered and ordered[0] is entry:
+            _heavy_running = True
+            _heavy_waiters.remove(entry)
+            _heavy_queue.remove(job["id"])
+            job["queue_pos"] = None
+            return
+        entry["event"].clear()
+        try:
+            await asyncio.wait_for(entry["event"].wait(), timeout=2)
+        except asyncio.TimeoutError:
+            pass
+
+def _heavy_release():
+    global _heavy_running
+    _heavy_running = False
+    for e in _heavy_waiters:
+        e["event"].set()
+
+def _new_job(model, prompt, params, kind):
+    jid = uuid.uuid4().hex[:12]
+    job = {"id": jid, "model": model, "prompt": prompt, "params": params, "kind": kind,
+           "status": "queued", "status_text": "queued", "created": time.time(),
+           "result": None, "error": None, "seconds": None, "queue_pos": None}
+    _prompt_jobs[jid] = job
+    _hist_add(jid, model, prompt, params, kind)
+    return job
+
+async def _run_heavy(job, coro_fn):
+    """Serialize heavy generations; interactive jobs queue ahead of background."""
+    job["status_text"] = f"queued ({job.get('cls', 'interactive')})"
+    await _heavy_acquire(job)
+    try:
+        job["status"] = "running"
+        t0 = time.time()
+        try:
+            job["budget"] = await _budget_prepare(job, job["kind"])
+            job["status_text"] = "running"
+            result = await coro_fn(job)
+            job["result"] = result
+            job["status"] = "done"
+            job["status_text"] = "done"
+        except Exception as e:
+            job["status"] = "error"
+            job["error"] = str(e)[:400]
+            job["status_text"] = "error"
+        job["seconds"] = round(time.time() - t0, 1)
+        _hist_finish(job["id"], job["status"], job["result"] or {"error": job["error"]}, job["seconds"])
+        await _budget_restore(job)
+    finally:
+        _heavy_release()
+
+async def _poll_service_job(base, job_id, timeout_s=1800):
+    """Poll a service job; a 404 means the service restarted and lost the job —
+    fail fast instead of spinning to the timeout (Forge job-lost pattern)."""
+    t0 = time.time()
+    while time.time() - t0 < timeout_s:
+        r = await client.get(f"{base}/jobs/{job_id}", timeout=15)
+        if r.status_code == 404:
+            raise RuntimeError("job lost — the service restarted mid-job; please re-run")
+        r.raise_for_status()
+        d = r.json()
+        if d.get("status") == "done":
+            return d
+        if d.get("status") in ("failed", "error"):
+            raise RuntimeError(str(d.get("error") or d.get("status"))[:400])
+        await asyncio.sleep(3)
+    raise TimeoutError("job timed out")
+
+@app.get("/api/prompt/models")
+async def prompt_models():
+    chat = [
+        {"id": "chat:coder", "label": "Qwen3-Coder-30B — fast, code + general", "timing": "~63 tok/s"},
+        {"id": "chat:vlm", "label": "Qwen3-VL-30B — sees attached images", "timing": "~2 s/answer", "vision": True},
+    ]
+    try:
+        r = await client.get(f"{OLLAMA}/api/tags", timeout=5)
+        for m in r.json().get("models", []):
+            caps = m.get("capabilities", [])
+            chat.append({"id": f"chat:ollama:{m['name']}",
+                         "label": f"{m['name']} (Ollama, {m.get('details', {}).get('parameter_size', '?')})",
+                         "timing": "first reply loads the model",
+                         "vision": "vision" in caps})
+    except Exception:
+        pass
+    return {"groups": [
+        {"modality": "chat", "label": "Chat / text", "models": chat},
+        {"modality": "image", "label": "Image", "models": [
+            {"id": "image:lightning", "label": "SDXL Lightning", "timing": "~5 s"},
+            {"id": "image:sdxl", "label": "SDXL base", "timing": "~15 s"},
+            {"id": "image:flux", "label": "FLUX.1-dev — best quality", "timing": "~60–90 s"},
+        ]},
+        {"modality": "video", "label": "Video", "models": [
+            {"id": "video:wan", "label": "Wan2.2-TI2V-5B (text or image → video)", "timing": "quick ~1 min · standard ~5 min"},
+        ]},
+        {"modality": "3d", "label": "3D", "models": [
+            {"id": "3d:triposg", "label": "TripoSG photo→3D", "timing": "~30 s warm"},
+            {"id": "3d:hunyuan", "label": "Hunyuan3D-2.1 photo→3D", "timing": "~2 min"},
+            {"id": "3d:hunyuan-paint", "label": "Hunyuan3D-2.1 + PBR paint", "timing": "~7 min"},
+            {"id": "3d:foundry", "label": "Foundry parametric mint", "timing": "~3 s"},
+        ]},
+        {"modality": "perception", "label": "Perception", "models": [
+            {"id": "perc:judge", "label": "JEV judge — does the text hold together?", "timing": "~0.2 s"},
+            {"id": "perc:similarity", "label": "I-JEPA image similarity (2 images)", "timing": "~1 s"},
+        ]},
+    ]}
+
+def _chat_backend(model_id):
+    if model_id == "chat:coder":
+        return CODER, "Qwen3-Coder-30B-A3B-Instruct"
+    if model_id == "chat:vlm":
+        return VLM, "qwen3-vl-30b-a3b"
+    if model_id.startswith("chat:ollama:"):
+        return OLLAMA, model_id.split("chat:ollama:", 1)[1]
+    return None, None
+
+@app.post("/api/prompt/run")
+async def prompt_run(request: Request, model: str = Form(...), prompt: str = Form(""),
+                     params: str = Form("{}"), gallery: str = Form(""),
+                     image: UploadFile | None = File(None),
+                     image2: UploadFile | None = File(None)):
+    try:
+        p = json.loads(params) if params else {}
+    except Exception:
+        p = {}
+    img_raw = await image.read() if image is not None and image.filename else None
+    img2_raw = await image2.read() if image2 is not None and image2.filename else None
+    if img_raw is None and gallery:
+        gp = (COMFY_OUT / gallery).resolve()
+        if gp.parent == COMFY_OUT.resolve() and gp.exists():
+            img_raw = await asyncio.to_thread(gp.read_bytes)
+    kind = model.split(":", 1)[0] if ":" in model else ""
+    job = _new_job(model, prompt, p, kind)
+    job["cls"] = "background" if request.headers.get("x-thor-job-class") == "background" else "interactive"
+    if job["cls"] == "interactive" and kind in ("image", "video", "3d"):
+        globals().__setitem__("_last_interactive_ts", time.time())
+
+    if kind == "chat":
+        base, name = _chat_backend(model)
+        if base is None:
+            _hist_finish(job["id"], "error", {"error": "unknown chat model"}, 0)
+            return JSONResponse({"error": "unknown chat model"}, status_code=400)
+        messages = []
+        if p.get("system"):
+            messages.append({"role": "system", "content": p["system"]})
+        if img_raw is not None:
+            import base64 as _b64
+            mime = "image/png" if img_raw[:8].startswith(b"\x89PNG") else "image/jpeg"
+            messages.append({"role": "user", "content": [
+                {"type": "text", "text": prompt or "Describe this image."},
+                {"type": "image_url", "image_url": {"url": f"data:{mime};base64," + _b64.b64encode(img_raw).decode()}}]})
+        else:
+            messages.append({"role": "user", "content": prompt})
+        payload = {"model": name, "messages": messages, "stream": True,
+                   "temperature": float(p.get("temperature", 0.7)),
+                   "max_tokens": int(p.get("max_tokens", 1024))}
+        if base == OLLAMA:
+            # Ollama thinking models stream reasoning first and can eat the whole
+            # token budget before answering; reasoning_effort none disables that.
+            payload["reasoning_effort"] = p.get("reasoning_effort", "none")
+        job["status"] = "running"; job["status_text"] = "streaming"
+
+        async def gen():
+            t0 = time.time(); text = ""; err = None
+            yield f"data: {json.dumps({'type': 'job', 'job_id': job['id'], 'model': model})}\n\n"
+            try:
+                async with client.stream("POST", f"{base}/v1/chat/completions", json=payload,
+                                         timeout=httpx.Timeout(900.0, connect=10.0)) as r:
+                    if r.status_code != 200:
+                        body = (await r.aread()).decode()[:300]
+                        raise RuntimeError(f"backend {r.status_code}: {body}")
+                    async for line in r.aiter_lines():
+                        if not line.startswith("data:"):
+                            continue
+                        data = line[5:].strip()
+                        if data == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(data)
+                            d0 = chunk["choices"][0]["delta"]
+                            delta = d0.get("content") or ""
+                            think = d0.get("reasoning") or d0.get("reasoning_content") or ""
+                        except Exception:
+                            continue
+                        if think:
+                            yield f"data: {json.dumps({'type': 'thinking', 'text': think})}\n\n"
+                        if delta:
+                            text += delta
+                            yield f"data: {json.dumps({'type': 'delta', 'text': delta})}\n\n"
+            except Exception as e:
+                err = str(e)[:400]
+                yield f"data: {json.dumps({'type': 'error', 'error': err})}\n\n"
+            secs = round(time.time() - t0, 1)
+            job["seconds"] = secs
+            if err:
+                job["status"] = "error"; job["error"] = err
+                _hist_finish(job["id"], "error", {"error": err}, secs)
+            else:
+                job["status"] = "done"
+                job["result"] = {"kind": "chat", "text": text, "seconds": secs}
+                _hist_finish(job["id"], "done", job["result"], secs)
+                yield f"data: {json.dumps({'type': 'done', 'seconds': secs})}\n\n"
+        return StreamingResponse(gen(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    if kind == "image":
+        mname = model.split(":", 1)[1]
+        seed = int(p.get("seed", 4242)); size = p.get("size", "1024x1024")
+        w, h = (int(x) for x in size.split("x"))
+        neg = p.get("negative", NEG_DEFAULT)
+        async def do_image(j):
+            if mname == "flux":
+                wf = wf_flux(prompt, seed, w, h)
+            elif mname == "lightning":
+                wf = wf_sdxl(prompt, neg, seed, w, h, lightning=True)
+            else:
+                wf = wf_sdxl(prompt, neg, seed, w, h)
+            j["status_text"] = "generating image"
+            fname, secs = await comfy_run(wf)
+            return {"kind": "image", "url": f"/media/image/{fname}", "file": fname, "seconds": secs}
+        asyncio.create_task(_run_heavy(job, do_image))
+        return {"job_id": job["id"]}
+
+    if kind == "video":
+        preset = p.get("preset", "quick")
+        presets = {"quick": (640, 368, 25, 24), "standard": (832, 480, 49, 24), "long": (832, 480, 81, 24)}
+        w, h, frames, steps = presets.get(preset, presets["quick"])
+        payload = {"prompt": prompt, "width": w, "height": h, "num_frames": frames,
+                   "num_inference_steps": steps, "seed": int(p.get("seed", 4242)), "fps": 24}
+        if img_raw is not None:
+            import base64 as _b64
+            payload["image_b64"] = _b64.b64encode(img_raw).decode()
+        async def do_video(j):
+            # Load watchdog: Wan2.2's move-to-GPU can stall indefinitely under
+            # memory fragmentation. If "loading" persists >300 s, restart the
+            # video service once and resubmit.
+            for attempt in (1, 2):
+                j["status_text"] = "loading Wan2.2 / generating" + (" (retry)" if attempt == 2 else "")
+                r = await client.post(f"{VIDEO}/generate", json=payload, timeout=30)
+                r.raise_for_status()
+                jid = r.json()["job_id"]
+                t0 = time.time(); load_since = None; d = None
+                while time.time() - t0 < 1800:
+                    try:
+                        rr = await client.get(f"{VIDEO}/jobs/{jid}", timeout=15)
+                    except Exception:
+                        if attempt == 1 and time.time() - t0 > 300:
+                            break
+                        await asyncio.sleep(3); continue
+                    if rr.status_code == 404:
+                        raise RuntimeError("job lost — the service restarted mid-job; please re-run")
+                    rr.raise_for_status()
+                    d = rr.json()
+                    if d.get("status") == "done":
+                        break
+                    if d.get("status") in ("failed", "error"):
+                        raise RuntimeError(str(d.get("error") or d.get("status"))[:400])
+                    if d.get("status") == "loading":
+                        load_since = load_since or time.time()
+                        j["status_text"] = f"loading Wan2.2 ({int(time.time() - load_since)} s)"
+                        if attempt == 1 and time.time() - load_since > 300:
+                            break
+                    else:
+                        j["status_text"] = f"generating ({int(time.time() - t0)} s)"
+                        if attempt == 1 and time.time() - t0 > 600:
+                            j["status_text"] = "generation stalled — restarting video service and retrying"
+                            break
+                    await asyncio.sleep(3)
+                if d and d.get("status") == "done":
+                    return {"kind": "video", "url": f"/media/video/{d['file']}", "file": d["file"],
+                            "load_s": d.get("load_s"), "gen_s": d.get("gen_s"),
+                            "attempts": attempt}
+                if attempt == 1:
+                    j["status_text"] = "Wan load stalled — restarting video service and retrying"
+                    proc = await asyncio.create_subprocess_exec(
+                        "sudo", "systemctl", "restart", "video-studio",
+                        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                    await proc.wait()
+                    await asyncio.sleep(5)
+                    continue
+                raise TimeoutError("video job timed out")
+        asyncio.create_task(_run_heavy(job, do_video))
+        return {"job_id": job["id"]}
+
+    if kind == "3d":
+        engine = model.split(":", 1)[1]
+        seed = int(p.get("seed", 4242)); steps = int(p.get("steps", 50))
+        if engine == "foundry":
+            archetype = p.get("archetype", "fishing_boat")
+            async def do_mint(j):
+                j["status_text"] = "minting"
+                d = await mint(archetype=archetype, seed=seed)
+                if isinstance(d, JSONResponse):
+                    raise RuntimeError(d.body.decode()[:300])
+                return {"kind": "3d", "preview_url": d.get("preview"), "glb_url": d["glb_url"],
+                        "stats": d["result"]}
+            asyncio.create_task(_run_heavy(job, do_mint))
+            return {"job_id": job["id"]}
+        if img_raw is None:
+            _hist_finish(job["id"], "error", {"error": "photo→3D needs an attached image"}, 0)
+            return JSONResponse({"error": "photo→3D needs an attached image (or pick a gallery image)"},
+                                status_code=400)
+        base, sub, paint = GEN3D_ENGINES[engine]
+        import base64 as _b64
+        payload = {"image_b64": _b64.b64encode(img_raw).decode(), "seed": seed,
+                   "steps": max(5, min(steps, 100))}
+        if sub == "hunyuan":
+            payload["paint"] = paint
+        async def do_3d(j):
+            j["status_text"] = "loading model / generating mesh" + (" + painting" if paint else "")
+            r = await client.post(f"{base}/generate", json=payload, timeout=30)
+            r.raise_for_status()
+            d = await _poll_service_job(base, r.json()["job_id"])
+            out = {"kind": "3d", "engine": engine, "faces": d.get("faces"), "verts": d.get("verts"),
+                   "gen_s": d.get("gen_s") or d.get("shape_s"), "paint_s": d.get("paint_s")}
+            if d.get("preview"):
+                out["preview_url"] = f"/media/gen3d/{sub}/{d['preview']}"
+            if d.get("file"):
+                out["glb_url"] = f"/media/gen3d/{sub}/{d['file']}"
+                try:
+                    out["size_bytes"] = (GEN3D_DIRS[sub] / d["file"]).stat().st_size
+                except Exception:
+                    pass
+            return out
+        asyncio.create_task(_run_heavy(job, do_3d))
+        return {"job_id": job["id"]}
+
+    if kind == "perc":
+        job["status"] = "running"
+        t0 = time.time()
+        try:
+            if model == "perc:judge":
+                r = await client.post(f"{JEV}/judge",
+                                      json={"text": prompt, "question": p.get("question", "Is this text coherent?")},
+                                      timeout=30)
+                r.raise_for_status()
+                result = {"kind": "json", "data": r.json()}
+            else:
+                if img_raw is None or img2_raw is None:
+                    raise RuntimeError("similarity needs two attached images")
+                async def emb(raw):
+                    rr = await client.post(f"{JEV}/embed/image", files={"file": ("img", raw)}, timeout=60)
+                    rr.raise_for_status()
+                    return rr.json()["embedding"]
+                ea, eb = await emb(img_raw), await emb(img2_raw)
+                dot = sum(x * y for x, y in zip(ea, eb))
+                na = math.sqrt(sum(x * x for x in ea)); nb = math.sqrt(sum(y * y for y in eb))
+                result = {"kind": "json", "data": {"cosine_similarity": round(dot / (na * nb), 4), "dim": len(ea)}}
+            job["result"] = result; job["status"] = "done"
+        except Exception as e:
+            job["status"] = "error"; job["error"] = str(e)[:400]
+        job["seconds"] = round(time.time() - t0, 1)
+        _hist_finish(job["id"], job["status"], job["result"] or {"error": job["error"]}, job["seconds"])
+        return {"job_id": job["id"]}
+
+    _hist_finish(job["id"], "error", {"error": "unknown model"}, 0)
+    return JSONResponse({"error": "unknown model"}, status_code=400)
+
+@app.get("/api/prompt/jobs/{job_id}")
+async def prompt_job(job_id: str):
+    job = _prompt_jobs.get(job_id)
+    if job is None:
+        return JSONResponse({"error": "job not found (portal may have restarted)"}, status_code=404)
+    out = {k: job[k] for k in ("id", "model", "kind", "status", "status_text", "queue_pos",
+                                "result", "error", "seconds")}
+    out["queue_class"] = job.get("cls", "interactive")
+    if job["status"] == "queued" and job.get("queue_pos"):
+        out["status_text"] = (f"queued (background) — position {job['queue_pos']}; interactive jobs go first"
+                              if out["queue_class"] == "background" else f"queued — position {job['queue_pos']}")
+    return out
+
+@app.get("/api/prompt/history")
+async def prompt_history(limit: int = 30):
+    try:
+        c = _hist_db()
+        rows = c.execute("SELECT id,ts,model,prompt,params,kind,status,result,seconds "
+                         "FROM history ORDER BY ts DESC LIMIT ?", (max(1, min(limit, 100)),)).fetchall()
+        c.close()
+    except Exception:
+        rows = []
+    out = []
+    for r in rows:
+        out.append({"id": r[0], "ts": r[1], "model": r[2], "prompt": r[3],
+                    "params": json.loads(r[4] or "{}"), "kind": r[5], "status": r[6],
+                    "result": json.loads(r[7]) if r[7] else None, "seconds": r[8]})
+    return {"history": out}
+
+def _qr_png(name, url):
+    QR_DIR.mkdir(exist_ok=True)
+    p = QR_DIR / f"{name}.png"
+    if not p.exists():
+        try:
+            import segno
+            segno.make(url, error="m").save(str(p), scale=6, border=2)
+        except Exception:
+            return None
+    return f"/media/qr/{name}.png"
+
+@app.get("/media/qr/{name}")
+async def media_qr(name: str):
+    p = (QR_DIR / name).resolve()
+    if p.parent != QR_DIR.resolve() or not p.exists():
+        return JSONResponse({"error": "not found"}, status_code=404)
+    return FileResponse(p, media_type="image/png")
+
+def reach_card():
+    lan_qr = _qr_png("lan", f"http://{LAN_IP}")
+    name_qr = _qr_png("name", "http://thor.local")
+    ts_qr = _qr_png("tailnet", f"http://{TAILNET_IP}:{TAILNET_PORT}")
+    def cell(qr, url, note):
+        img = f'<img class="qr" src="{qr}" alt="QR for {url}">' if qr else ""
+        return f'<div class="reach">{img}<div><a href="{url}">{url}</a><p class="mut">{note}</p></div></div>'
+    return f"""<div class="card"><h2>Reach this portal</h2>
+{cell(lan_qr, f"http://{LAN_IP}", "On this Wi-Fi — works on every device. Scan or tap.")}
+{cell(name_qr, "http://thor.local", "On this Wi-Fi by name. Android often can't resolve .local — use the IP or QR.")}
+{cell(ts_qr, f"http://{TAILNET_IP}:{TAILNET_PORT}", f"From anywhere — needs Tailscale on (private tailnet route via the Oracle; never public). MagicDNS: http://ok:{TAILNET_PORT}")}
+</div>"""
+
+PROMPT_CSS = """
+.strip{display:flex;gap:12px;flex-wrap:wrap;align-items:center;font-size:13px;color:var(--mut)}
+.strip b{color:var(--tx)}
+.res{border:1px solid var(--line);border-radius:12px;padding:12px;margin:10px 0;background:#0d1117}
+.res h4{margin:0 0 6px;font-size:14px;color:var(--acc)}
+.res .txt{white-space:pre-wrap}
+.cmp{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px}
+.hist{font-size:13px}.hist div{border-top:1px solid var(--line);padding:8px 0;cursor:pointer}
+.hist div:hover{background:#21262d}
+.reach{display:flex;gap:14px;align-items:center;margin:10px 0}
+.qr{width:104px;height:104px;border-radius:8px;background:#fff;padding:4px}
+.chk{display:flex;gap:8px;align-items:center;margin:6px 0;font-size:14px}
+.chk input{width:auto}
+details{margin-top:8px}summary{cursor:pointer;color:var(--mut);font-size:14px}
+"""
+
+@app.get("/")
+async def prompt_page():
+    recent_imgs = sorted(COMFY_OUT.glob("*.png"), key=lambda p: p.stat().st_mtime, reverse=True)[:8] \
+        if COMFY_OUT.exists() else []
+    gal_opts = "".join(f'<option value="{p.name}">{p.name}</option>' for p in recent_imgs)
+    arch_opts = "".join(f'<option>{a}</option>' for a in ARCHETYPES)
+    body = f"""
+<style>{PROMPT_CSS}</style>
+<div class="card"><div class="strip" id="strip">loading status…</div></div>
+<div class="card"><h2>Prompt the Thor</h2>
+<label>Prompt</label><textarea id="prompt" placeholder="Ask, describe a picture, describe a video, paste text to judge…">{PROMPT_DEFAULT}</textarea>
+<label>Model</label><select id="model"></select>
+<p class="mut" id="mtiming"></p>
+<div class="chk"><input type="checkbox" id="compare"><label for="compare" style="margin:0">Compare mode — same prompt, several models side by side</label></div>
+<div id="cmpbox" style="display:none"></div>
+<div id="p-chat" class="params" style="display:none">
+ <div class="row"><div><label>Temperature</label><input type="text" id="temperature" value="0.7"></div>
+ <div><label>Max tokens</label><input type="text" id="max_tokens" value="1024"></div></div>
+ <label>System prompt (optional)</label><input type="text" id="system" placeholder="You are a helpful assistant">
+</div>
+<div id="p-image" class="params" style="display:none">
+ <div class="row"><div><label>Size</label><select id="size"><option>1024x1024</option><option>1216x832</option><option>832x1216</option><option>768x768</option></select></div>
+ <div><label>Seed</label><input type="text" id="iseed" value="4242"></div></div>
+ <label>Negative prompt (SDXL)</label><input type="text" id="negative" value="{NEG_DEFAULT}">
+</div>
+<div id="p-video" class="params" style="display:none">
+ <div class="row"><div><label>Preset</label><select id="preset"><option value="quick">Quick — 640×368, 25f</option><option value="standard">Standard — 832×480, 49f</option><option value="long">Long — 832×480, 81f</option></select></div>
+ <div><label>Seed</label><input type="text" id="vseed" value="4242"></div></div>
+</div>
+<div id="p-3d" class="params" style="display:none">
+ <div class="row"><div><label>Seed</label><input type="text" id="dseed" value="4242"></div>
+ <div><label>Steps</label><input type="text" id="dsteps" value="50"></div></div>
+ <label>Foundry archetype (mint only)</label><select id="archetype">{arch_opts}</select>
+</div>
+<div id="p-perception" class="params" style="display:none">
+ <label>Judge question</label><input type="text" id="question" value="Is this text coherent?">
+</div>
+<label>Attach image (vision chat · image-to-video · photo→3D · similarity A)</label>
+<input type="file" id="img" accept="image/*">
+<label>…or use a recent generated image</label>
+<select id="gallery"><option value="">— none —</option>{gal_opts}</select>
+<label>Second image (similarity B)</label>
+<input type="file" id="img2" accept="image/*">
+<div class="chk"><input type="checkbox" id="toshow" checked><label for="toshow" style="margin:0">Add successful assets to the Showcase</label></div>
+<button id="go">Run</button>
+<p id="st" class="mut"></p>
+<div id="results"></div></div>
+<div class="card"><h2>History</h2><p class="mut">Saved on the Thor — tap an entry to load it back into the box.</p>
+<div class="hist" id="hist"></div></div>
+{reach_card()}
+<div class="card"><h2>How to use</h2>
+<p class="mut">One box, every model on the Thor. Chat answers stream as they generate; images,
+video and 3D run as jobs with live status (heavy jobs queue one at a time so the GPU's memory
+budget holds — the status line shows your queue position and how much memory is free). Compare
+mode runs one prompt across several chat or image models so you can judge them side by side.
+Attach a photo to talk to the vision model, animate it, or turn it into a 3D mesh.</p>
+<h3>For laptops &amp; agents</h3>
+<pre>curl http://thor.local/api/prompt/models
+curl -X POST http://thor.local/api/prompt/run -d model=image:lightning \\
+  --data-urlencode "prompt=a lighthouse at dusk"
+curl http://thor.local/api/prompt/jobs/JOB_ID
+curl http://thor.local/api/prompt/history</pre></div>
+<script>
+const $=id=>document.getElementById(id);
+let CAT={{}};
+async function loadModels(){{
+ const d=await (await fetch('/api/prompt/models')).json();
+ const sel=$('model'); sel.innerHTML='';
+ d.groups.forEach(g=>{{CAT[g.modality]=g.models;
+  const og=document.createElement('optgroup'); og.label=g.label;
+  g.models.forEach(m=>{{const o=document.createElement('option');o.value=m.id;o.textContent=m.label+' · '+m.timing;o.dataset.mod=g.modality;og.appendChild(o)}});
+  sel.appendChild(og)}});
+ onModel();
+}}
+function curMod(){{const o=$('model').selectedOptions[0];return o?o.dataset.mod:''}}
+function onModel(){{
+ const mod=curMod();
+ ['chat','image','video','3d','perception'].forEach(m=>$('p-'+m).style.display=(m===mod?'block':'none'));
+ buildCompare();
+}}
+function buildCompare(){{
+ const box=$('cmpbox'); box.innerHTML='';
+ if(!$('compare').checked){{box.style.display='none';return}}
+ box.style.display='block';
+ const mod=curMod();
+ if(mod!=='chat'&&mod!=='image'){{box.innerHTML='<p class="mut">Compare works for chat and image models.</p>';return}}
+ (CAT[mod]||[]).forEach(m=>{{
+  const d=document.createElement('div');d.className='chk';
+  d.innerHTML='<input type="checkbox" class="cmpm" value="'+m.id+'"><span>'+m.label+'</span>';
+  box.appendChild(d)}});
+}}
+$('model').onchange=onModel; $('compare').onchange=buildCompare;
+async function strip(){{
+ try{{const d=await (await fetch('/api/status')).json();const t=d.thor;
+  const dots=d.services.map(s=>'<span class="dot" style="background:'+(s.up?'var(--ok)':'var(--bad)')+'"></span>'+s.id).join(' ');
+  $('strip').innerHTML='<span>GPU <b>'+(t.gpu_util??'?')+'%</b> '+(t.gpu_temp??'?')+'°C</span><span>RAM free <b>'+(t.ram_available_gb??'?')+' GB</b></span><span>Disk <b>'+(t.disk_free_gb??'?')+' GB</b></span><span>'+dots+'</span>';
+ }}catch(e){{}}
+}}
+strip(); setInterval(strip,10000);
+function paramsFor(mod){{
+ if(mod==='chat')return {{temperature:parseFloat($('temperature').value)||0.7,max_tokens:parseInt($('max_tokens').value)||1024,system:$('system').value}};
+ if(mod==='image')return {{seed:parseInt($('iseed').value)||4242,size:$('size').value,negative:$('negative').value}};
+ if(mod==='video')return {{preset:$('preset').value,seed:parseInt($('vseed').value)||4242}};
+ if(mod==='3d')return {{seed:parseInt($('dseed').value)||4242,steps:parseInt($('dsteps').value)||50,archetype:$('archetype').value}};
+ if(mod==='perception')return {{question:$('question').value}};
+ return {{}};
+}}
+function mkCard(title){{
+ const c=document.createElement('div');c.className='res';
+ c.innerHTML='<h4></h4><div class="body"><span class="spin">starting…</span></div>';
+ c.querySelector('h4').textContent=title; return c;
+}}
+function renderResult(card,r,secs){{
+ const b=card.querySelector('.body');
+ if(!r){{b.innerHTML='<span class="bad">no result</span>';return}}
+ if(r.kind==='chat'){{b.innerHTML='<div class="txt"></div><p class="mut">'+secs+' s</p>';b.querySelector('.txt').textContent=r.text}}
+ else if(r.kind==='image'){{b.innerHTML='<img class="out" src="'+r.url+'"><p class="mut">'+r.seconds+' s · <a href="'+r.url+'">open</a></p>'}}
+ else if(r.kind==='video'){{b.innerHTML='<video class="out" controls playsinline autoplay src="'+r.url+'"></video><p class="mut">load '+r.load_s+' s · gen '+r.gen_s+' s</p>'}}
+ else if(r.kind==='3d'){{b.innerHTML=(r.preview_url?'<img class="out" src="'+r.preview_url+'">':'')+'<p class="mut">'+(r.faces?r.faces+' faces · ':'')+(r.gen_s?'gen '+r.gen_s+' s · ':'')+(r.paint_s?'paint '+r.paint_s+' s · ':'')+'<a href="'+r.glb_url+'">download GLB</a></p>'}}
+ else if(r.kind==='json'){{const pre=document.createElement('pre');pre.textContent=JSON.stringify(r.data,null,2);b.innerHTML='';b.appendChild(pre)}}
+ else{{b.textContent=JSON.stringify(r)}}
+}}
+async function runOne(model,prompt,card){{
+ const mod=model.split(':')[0];
+ const fd=new FormData();
+ fd.append('model',model); fd.append('prompt',prompt);
+ fd.append('params',JSON.stringify(paramsFor(mod==='perc'?'perception':mod)));
+ const f=$('img').files[0]; if(f)fd.append('image',f);
+ const f2=$('img2').files[0]; if(f2)fd.append('image2',f2);
+ if(!f&&$('gallery').value)fd.append('gallery',$('gallery').value);
+ const t0=Date.now();
+ if(mod==='chat'){{
+  const b=card.querySelector('.body'); b.innerHTML='<div class="txt"></div>';
+  const txt=b.querySelector('.txt');
+  const resp=await fetch('/api/prompt/run',{{method:'POST',body:fd}});
+  if(!resp.ok){{txt.textContent='Error: '+resp.status;return}}
+  const reader=resp.body.getReader(); const dec=new TextDecoder(); let buf='';
+  while(true){{const {{done,value}}=await reader.read(); if(done)break;
+   buf+=dec.decode(value,{{stream:true}});
+   let i; while((i=buf.indexOf('\\n\\n'))>=0){{const ev=buf.slice(0,i);buf=buf.slice(i+2);
+    if(!ev.startsWith('data:'))continue;
+    try{{const d=JSON.parse(ev.slice(5));
+     if(d.type==='thinking'){{if(!txt.dataset.think){{txt.dataset.think='1';const th=document.createElement('div');th.className='mut';th.style.fontStyle='italic';th.textContent='thinking… ';b.insertBefore(th,txt)}}}}
+     if(d.type==='delta')txt.textContent+=d.text;
+     if(d.type==='error')txt.textContent+='\\n[error: '+d.error+']';
+     if(d.type==='done'){{const p=document.createElement('p');p.className='mut';p.textContent=d.seconds+' s';b.appendChild(p)}}
+    }}catch(e){{}}}}}}
+  return;
+ }}
+ const r=await fetch('/api/prompt/run',{{method:'POST',body:fd}});
+ const d=await r.json();
+ if(d.error){{card.querySelector('.body').innerHTML='<span class="bad">Error: '+d.error+'</span>';return}}
+ const jid=d.job_id;
+ let misses=0;
+ while(true){{
+  let jr;
+  try{{jr=await fetch('/api/prompt/jobs/'+jid); misses=0}}
+  catch(e){{ if(++misses>20){{card.querySelector('.body').innerHTML='<span class="bad">Lost contact with the portal — the job may still finish; check History.</span>';return}}
+   card.querySelector('.body').innerHTML='<span class="spin">reconnecting…</span>';
+   await new Promise(res=>setTimeout(res,3000)); continue}}
+  if(jr.status===404){{card.querySelector('.body').innerHTML='<span class="bad">Job lost (portal restarted) — re-run.</span>';return}}
+  const j=await jr.json();
+  const el=((Date.now()-t0)/1000).toFixed(0);
+  if(j.status==='done'){{renderResult(card,j.result,j.seconds);
+   if($('toshow').checked&&(j.result.kind==='image'||j.result.kind==='video'||j.result.kind==='3d')){{
+    fetch('/api/showcase/add',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{history_id:jid,source:'prompt'}})}})
+     .then(r=>r.json()).then(d=>{{if(d.ok)card.querySelector('.body').insertAdjacentHTML('beforeend','<p class="mut">Added to <a href="/showcase">Showcase</a>.</p>')}}).catch(()=>{{}});}}
+   return}}
+  if(j.status==='error'){{card.querySelector('.body').innerHTML='<span class="bad">Error: '+(j.error||'unknown')+'</span>';return}}
+  card.querySelector('.body').innerHTML='<span class="spin">'+(j.status_text||j.status)+(j.queue_pos?' · queue #'+j.queue_pos:'')+' · '+el+' s</span>';
+  await new Promise(res=>setTimeout(res,2500));
+ }}
+}}
+$('go').onclick=async()=>{{
+ const prompt=$('prompt').value.trim();
+ const res=$('results'); res.innerHTML='';
+ let models=[$('model').value];
+ if($('compare').checked){{
+  const sel=[...document.querySelectorAll('.cmpm:checked')].map(x=>x.value);
+  if(sel.length)models=sel.slice(0,3);
+ }}
+ const wrap=document.createElement('div');
+ if(models.length>1)wrap.className='cmp';
+ res.appendChild(wrap);
+ const cards=models.map(m=>{{const c=mkCard(m);wrap.appendChild(c);return [m,c]}});
+ $('st').textContent='Running '+models.length+' model(s)…';
+ const mod=models[0].split(':')[0];
+ if(mod==='image'){{for(const [m,c] of cards)await runOne(m,prompt,c)}}
+ else{{await Promise.all(cards.map(([m,c])=>runOne(m,prompt,c)))}}
+ $('st').textContent='Done.'; loadHist();
+}};
+async function loadHist(){{
+ try{{const d=await (await fetch('/api/prompt/history?limit=20')).json();
+  const h=$('hist'); h.innerHTML='';
+  d.history.forEach(e=>{{
+   const div=document.createElement('div');
+   const when=new Date(e.ts*1000).toLocaleTimeString([],{{hour:'2-digit',minute:'2-digit'}});
+   div.innerHTML='<b></b> <span class="mut"></span><br><span></span>';
+   div.querySelector('b').textContent=e.model;
+   div.querySelector('.mut').textContent=when+' · '+e.status+(e.seconds?' · '+e.seconds+' s':'');
+   div.querySelectorAll('span')[1].textContent=(e.prompt||'').slice(0,110);
+   div.onclick=()=>{{ $('prompt').value=e.prompt||'';
+    const sel=$('model'); for(const o of sel.options)if(o.value===e.model)sel.value=e.model; onModel();
+    window.scrollTo({{top:0,behavior:'smooth'}})}};
+   h.appendChild(div)}});
+ }}catch(e){{}}
+}}
+loadModels().then(()=>{{
+ const q=new URLSearchParams(location.search);
+ if(q.get('prompt'))$('prompt').value=q.get('prompt');
+ if(q.get('model')){{const sel=$('model'); for(const o of sel.options)if(o.value===q.get('model'))sel.value=q.get('model'); onModel();}}
+ if(q.get('seed')){{['iseed','vseed','dseed'].forEach(id=>{{const el=$(id); if(el)el.value=q.get('seed')}})}}
+}});
+loadHist();
+</script>"""
+    return page("Prompt", "prompt", body)
+
+
+# ---------- showcase ----------
+
+def _showcase_db():
+    conn = sqlite3.connect(HIST_DB)
+    conn.execute("""CREATE TABLE IF NOT EXISTS showcase(
+        id TEXT PRIMARY KEY, ts REAL, kind TEXT, title TEXT, model TEXT,
+        prompt TEXT, params TEXT, media_url TEXT, glb_url TEXT,
+        seconds REAL, source TEXT)""")
+    return conn
+
+def showcase_add(entry):
+    c = _showcase_db()
+    c.execute("INSERT OR REPLACE INTO showcase VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+              (entry["id"], entry.get("ts", time.time()), entry["kind"], entry.get("title", ""),
+               entry.get("model", ""), entry.get("prompt"), json.dumps(entry.get("params", {})),
+               entry.get("media_url"), entry.get("glb_url"), entry.get("seconds"),
+               entry.get("source", "manual")))
+    c.commit(); c.close()
+
+@app.get("/api/showcase")
+async def showcase_list():
+    try:
+        c = _showcase_db()
+        rows = c.execute("SELECT id,ts,kind,title,model,prompt,params,media_url,glb_url,seconds,source "
+                         "FROM showcase ORDER BY ts DESC").fetchall()
+        c.close()
+    except Exception:
+        rows = []
+    return {"entries": [{"id": r[0], "ts": r[1], "kind": r[2], "title": r[3], "model": r[4],
+                         "prompt": r[5], "params": json.loads(r[6] or "{}"), "media_url": r[7],
+                         "glb_url": r[8], "seconds": r[9], "source": r[10]} for r in rows]}
+
+@app.post("/api/showcase/add")
+async def showcase_add_api(payload: dict):
+    hid = payload.get("history_id", "")
+    c = _hist_db()
+    row = c.execute("SELECT model,prompt,params,kind,result,seconds FROM history WHERE id=?",
+                    (hid,)).fetchone()
+    c.close()
+    if not row:
+        return JSONResponse({"error": "history entry not found"}, status_code=404)
+    model, prompt, params, kind, result, seconds = row
+    result = json.loads(result) if result else {}
+    media_url = result.get("url") or result.get("preview_url")
+    glb_url = result.get("glb_url")
+    if not media_url and not glb_url:
+        return JSONResponse({"error": "that run produced no asset to showcase"}, status_code=400)
+    entry = {"id": f"hist-{hid}", "kind": result.get("kind", kind), "title": payload.get("title", ""),
+             "model": model, "prompt": prompt, "params": json.loads(params or "{}"),
+             "media_url": media_url, "glb_url": glb_url, "seconds": seconds,
+             "source": payload.get("source", "prompt")}
+    showcase_add(entry)
+    return {"ok": True, "id": entry["id"]}
+
+@app.post("/api/showcase/add-card")
+async def showcase_add_card(payload: dict):
+    media_url = payload.get("media_url")
+    glb_url = payload.get("glb_url")
+    if not media_url and not glb_url:
+        return JSONResponse({"error": "no asset url"}, status_code=400)
+    entry = {"id": "card-" + uuid.uuid4().hex[:12], "kind": payload.get("kind", "image"),
+             "title": payload.get("title", ""), "model": payload.get("model", ""),
+             "prompt": payload.get("prompt"), "params": payload.get("params", {}),
+             "media_url": media_url, "glb_url": glb_url,
+             "seconds": payload.get("seconds"), "source": payload.get("source", "iterate")}
+    showcase_add(entry)
+    return {"ok": True, "id": entry["id"]}
+
+@app.post("/api/showcase/remove")
+async def showcase_remove(payload: dict):
+    c = _showcase_db()
+    c.execute("DELETE FROM showcase WHERE id=?", (payload.get("id", ""),))
+    c.commit(); c.close()
+    return {"ok": True}
+
+SHOWCASE_CSS = """
+.sc-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:14px}
+.sc-card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px}
+.sc-card img,.sc-card video{width:100%;border-radius:10px;border:1px solid var(--line)}
+.sc-card .prompt{font-size:13px;background:#0d1117;border:1px solid var(--line);border-radius:8px;padding:8px;white-space:pre-wrap;word-break:break-word}
+.sc-card .meta{font-size:12px;color:var(--mut);margin:6px 0}
+.sc-actions{display:flex;gap:8px}.sc-actions button{margin-top:8px;padding:9px;font-size:14px}
+.badge{display:inline-block;border:1px solid var(--line);border-radius:999px;padding:1px 8px;font-size:11px;color:var(--mut)}
+"""
+
+@app.get("/showcase")
+async def showcase_page():
+    body = f"""
+<style>{SHOWCASE_CSS}</style>
+<div class="card"><h2>Showcase — assets and the prompts that made them</h2>
+<p class="mut">Every piece here carries its exact prompt, model and settings. <b>Remix</b> loads it
+into the Prompt page; <b>Iterate</b> opens a conversation that starts from this asset and refines it.
+Pieces marked <span class="badge">playtest</span> were made while testing the portal itself.</p></div>
+<div class="sc-grid" id="grid"></div>
+<script>
+const $=id=>document.getElementById(id);
+function esc(s){{return (s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;")}}
+async function load(){{
+ const d=await (await fetch('/api/showcase')).json();
+ const g=$('grid'); g.innerHTML='';
+ d.entries.forEach(e=>{{
+  const c=document.createElement('div'); c.className='sc-card';
+  let media='';
+  if(e.kind==='video'&&e.media_url)media='<video controls playsinline loop muted src="'+e.media_url+'"></video>';
+  else if(e.media_url)media='<img loading="lazy" src="'+e.media_url+'">';
+  const when=new Date(e.ts*1000).toLocaleDateString([],{{month:'short',day:'numeric'}});
+  const pr=e.prompt?esc(e.prompt):'<i>prompt not recorded</i>';
+  const params=Object.entries(e.params||{{}}).map(([k,v])=>k+'='+v).join(' · ');
+  c.innerHTML=media+'<div class="meta"><b>'+esc(e.model)+'</b> · '+when+(e.seconds?' · '+e.seconds+' s':'')+
+   ' <span class="badge">'+esc(e.source)+'</span></div>'+
+   (e.title?'<div><b>'+esc(e.title)+'</b></div>':'')+
+   '<div class="prompt">'+pr+'</div>'+
+   (params?'<div class="meta">'+esc(params)+'</div>':'')+
+   (e.glb_url?'<p><a href="'+e.glb_url+'">Download GLB</a></p>':'')+
+   '<div class="sc-actions"><button class="ghost remix">Remix</button><button class="ghost iter">Iterate</button><button class="ghost copy">Copy prompt</button></div>';
+  c.querySelector('.remix').onclick=()=>{{
+   const q=new URLSearchParams({{prompt:e.prompt||'',model:e.model}});
+   if(e.params&&e.params.seed!==undefined)q.set('seed',e.params.seed);
+   location.href='/?'+q.toString()}};
+  c.querySelector('.iter').onclick=()=>{{
+   const q=new URLSearchParams({{seed_prompt:e.prompt||'',seed_model:e.model,seed_media:e.media_url||'',seed_title:e.title||e.model}});
+   location.href='/iterate?'+q.toString()}};
+  c.querySelector('.copy').onclick=()=>navigator.clipboard&&navigator.clipboard.writeText(e.prompt||'');
+  g.appendChild(c);
+ }});
+ if(!d.entries.length)g.innerHTML='<p class="mut">Nothing here yet — generate something on the Prompt page and add it.</p>';
+}}
+load();
+</script>"""
+    return page("Showcase", "showcase", body)
+
+# ---------- iterate (vibe-coding loop on Forge sessions) ----------
+
+ITERATE_SEED = (
+    "You are my iteration partner for making assets on this Thor. We will refine one idea "
+    "version by version. Rules for every turn: (1) state the exact generation prompt and seed "
+    "you are about to use, in a line starting with 'Prompt:'; (2) run the generation; "
+    "(3) critique the result honestly — describe what you see (use your vision tool) and judge "
+    "it against my intent (use your judge tool); (4) end your reply with exactly three short "
+    "refinement directions, each on its own line starting with 'Try:'. When I steer "
+    "('warmer light', 'more weathered'), fold the change into the next prompt and say what "
+    "changed. When I ask for code, write it, run it in your sandbox, and show code + output. "
+    "Keep each version's prompt self-contained so any version can be branched from later.")
+
+@app.post("/api/iterate/threads")
+async def iterate_new_thread(payload: dict):
+    title = payload.get("title") or ("Iterate " + time.strftime("%H:%M"))
+    r = await client.post(f"{AGENT}/api/sessions",
+                          json={"title": title, "project": payload.get("project", "iterate"),
+                                "backend": payload.get("backend", "local")}, timeout=15)
+    d = r.json()
+    sid = d.get("id") or d.get("session", {}).get("id")
+    return {"id": sid, "seed": ITERATE_SEED}
+
+@app.get("/api/iterate/threads/{sid}/versions")
+async def iterate_versions(sid: str):
+    r = await client.get(f"{AGENT}/api/sessions/{sid}", timeout=15)
+    if r.status_code != 200:
+        return JSONResponse({"error": "thread not found"}, status_code=404)
+    d = r.json()
+    versions = []
+    last_user = ""
+    for m in d.get("messages", []):
+        if m.get("role") == "user":
+            last_user = m.get("content", "")
+        for c in m.get("cards", []) or []:
+            if c.get("kind") in ("image", "video", "model3d"):
+                versions.append({"n": len(versions) + 1, "kind": c["kind"],
+                                 "url": c.get("url") or c.get("preview_url"),
+                                 "glb_url": c.get("glb_url"), "caption": c.get("caption", ""),
+                                 "prompt": c.get("prompt"), "seed": c.get("seed"),
+                                 "model": c.get("model") or c.get("engine"),
+                                 "steering": last_user[:200], "ts": m.get("ts")})
+    return {"versions": versions}
+
+@app.post("/api/iterate/threads/{sid}/branch")
+async def iterate_branch(sid: str, payload: dict):
+    n = int(payload.get("version", 1))
+    v = (await iterate_versions(sid))
+    if isinstance(v, JSONResponse):
+        return v
+    versions = v["versions"]
+    if not (1 <= n <= len(versions)):
+        return JSONResponse({"error": "no such version"}, status_code=400)
+    ver = versions[n - 1]
+    r = await client.post(f"{AGENT}/api/sessions",
+                          json={"title": f"Branch from v{n}", "project": "iterate",
+                                "backend": "local"}, timeout=15)
+    d = r.json()
+    nsid = d.get("id") or d.get("session", {}).get("id")
+    attach = None
+    if ver.get("url") and ver["kind"] == "image":
+        try:
+            img = await client.get(f"http://127.0.0.1:8100{ver['url']}", timeout=20)
+            if img.status_code == 200:
+                ar = await client.post(f"{AGENT}/api/sessions/{nsid}/attach",
+                                       files={"image": ("branch.png", img.content)}, timeout=30)
+                attach = ar.json().get("file")
+        except Exception:
+            pass
+    return {"id": nsid, "attach": attach,
+            "seed": ITERATE_SEED + f" We are branching from version {n} ({ver['caption']}). "
+                    f"The steering that produced it was: {ver['steering']}. "
+                    "Treat the attached image as the current version to refine."}
+
+ITERATE_CSS = """
+.vstrip{display:flex;gap:10px;overflow-x:auto;padding:6px 0}
+.vstrip .v{min-width:120px;border:1px solid var(--line);border-radius:10px;padding:6px;background:#0d1117;cursor:pointer}
+.vstrip .v.sel{border-color:var(--acc)}
+.vstrip img,.vstrip video{width:100%;border-radius:6px}
+.vstrip .cap{font-size:11px;color:var(--mut)}
+.chips{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+.chip{border:1px solid var(--acc);color:var(--acc);border-radius:999px;padding:6px 12px;font-size:14px;cursor:pointer;background:var(--card)}
+.cmp2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+"""
+
+@app.get("/iterate")
+async def iterate_page():
+    body = f"""
+<style>{ITERATE_CSS}</style>
+<div class="card"><h2>Iterate — refine an idea, version by version</h2>
+<p class="mut">Talk to Forge like a crew member: give it an idea, it drafts a prompt, runs the
+model, critiques the result, and offers three directions to try next. Steer in plain words —
+"warmer light", "more weathered hull", "now make it a video", "turn v2 into 3D". Ask for code
+and it writes and runs it in its sandbox. Every asset becomes a version below; tap one to
+branch from it, pick two to compare.</p>
+<div class="row"><div><label>Thread</label><select id="thread"></select></div>
+<div><button class="ghost" id="newthread" type="button">New thread</button></div></div>
+<div class="vstrip" id="vstrip"></div>
+<div id="cmpbox"></div>
+<div id="log" class="chatlog" style="margin-top:10px"></div>
+<div class="chips" id="chips"></div>
+<p id="status" class="mut"></p>
+<label>Steer the next version</label>
+<textarea id="msg" placeholder="e.g. A red troller leaving harbor at dawn — then make it warmer and more weathered"></textarea>
+<label>Attach an image (optional)</label><input type="file" id="attach" accept="image/*">
+<button id="go" type="button">Send</button></div>
+<div class="card"><h2>How it works</h2>
+<p class="mut">Each thread is a Forge session with project memory. Forge states the exact prompt
+and seed before generating, critiques its own output with the vision model and JEV judge, and
+ends each turn with three "Try:" refinements — tap one to run it. Versions are the media cards
+from the thread in order; branching starts a new thread seeded with that version's asset and
+steering. Code turns run in Forge's sandboxed workspace and show code + output inline.</p></div>
+<script>
+const $=id=>document.getElementById(id);
+let sid=null, seedText=null, seedAttach=null, versions=[], cmpSel=[];
+const log=$('log'), st=$('status');
+function esc(s){{return (s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;")}}
+function addMsg(role,text){{const d=document.createElement('div');d.className='msg '+(role=='user'?'u':'a');d.textContent=text;log.appendChild(d);d.scrollIntoView({{behavior:'smooth',block:'end'}});return d}}
+function addCard(c){{
+ const d=document.createElement('div');d.className='msg a';let h='';
+ if(c.kind=='image'&&c.url)h='<div class="mut">'+esc(c.caption||'')+'</div><img class="out" src="'+c.url+'">';
+ else if(c.kind=='video'&&c.url)h='<div class="mut">'+esc(c.caption||'')+'</div><video class="out" src="'+c.url+'" controls loop muted playsinline></video>';
+ else if(c.kind=='model3d')h='<div class="mut">'+esc(c.caption||'3D model')+'</div>'+(c.preview_url?'<img class="out" src="'+c.preview_url+'">':'')+(c.glb_url?'<p><a href="'+c.glb_url+'">Download GLB</a></p>':'');
+ else if(c.kind=='code')h='<div class="mut">'+esc(c.caption||'')+'</div>'+(c.code?'<pre>'+esc(c.code)+'</pre>':'')+'<pre>'+esc(c.body||'')+'</pre>';
+ else if(c.kind=='error')h='<div class="bad">'+esc(c.caption||'error')+'</div><pre>'+esc(c.body||'')+'</pre>';
+ else if(c.kind=='consent_request')h='<div class="mut">Freefall Drive needs consent:</div><p>'+esc(c.body||'')+'</p><label><input type="checkbox" class="consent"> Allow Drive</label><button type="button" class="consentgo">Allow &amp; run</button>';
+ else if(c.kind=='confirm_download')h='<div class="mut">'+esc(c.caption||'')+'</div><p>'+esc(c.body||'')+'</p><button type="button" class="dlgo">Confirm download</button>';
+ else h='<div class="mut">'+esc(c.caption||'')+'</div><pre>'+esc(c.body||'')+'</pre>';
+ d.innerHTML=h;log.appendChild(d);
+ const cg=d.querySelector('.consentgo');if(cg)cg.onclick=()=>{{if(d.querySelector('.consent').checked)send(lastUser,true);else alert('Tick consent first')}};
+ const dg=d.querySelector('.dlgo');if(dg)dg.onclick=()=>send('Yes — confirm the large download and proceed with confirm_large=true.',false);
+ d.scrollIntoView({{behavior:'smooth',block:'end'}});
+}}
+let lastUser='';
+function renderVersions(){{
+ const vs=$('vstrip'); vs.innerHTML='';
+ versions.forEach(v=>{{
+  const d=document.createElement('div'); d.className='v'+(cmpSel.includes(v.n)?' sel':'');
+  const media=v.kind==='video'?'<video src="'+v.url+'" muted playsinline></video>':'<img src="'+v.url+'">';
+  d.innerHTML=media+'<div class="cap">v'+v.n+' · '+esc(v.caption)+'</div>'+
+   '<div class="cap">'+esc(v.steering)+'</div>'+
+   '<button class="ghost" style="padding:5px;font-size:12px;margin-top:4px">Branch</button> '+
+   '<button class="ghost cmpb" style="padding:5px;font-size:12px;margin-top:4px">Compare</button>';
+  d.querySelector('button').onclick=async()=>{{
+   const r=await (await fetch('/api/iterate/threads/'+sid+'/branch',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{version:v.n}})}})).json();
+   if(r.id){{sid=r.id; seedText=r.seed; seedAttach=r.attach; await loadThreads(); await loadThread(); st.textContent='Branched from v'+v.n+' — steer the next version.'}}}};
+  d.querySelector('.cmpb').onclick=()=>{{
+   if(cmpSel.includes(v.n))cmpSel=cmpSel.filter(x=>x!==v.n); else cmpSel.push(v.n);
+   if(cmpSel.length>2)cmpSel=cmpSel.slice(-2);
+   renderVersions(); renderCompare();}};
+  vs.appendChild(d);
+ }});
+}}
+function renderCompare(){{
+ const box=$('cmpbox'); box.innerHTML='';
+ if(cmpSel.length!==2)return;
+ const [a,b]=cmpSel.map(n=>versions.find(v=>v.n===n));
+ const cell=v=>'<div class="res"><h4>v'+v.n+' · '+esc(v.caption)+'</h4>'+
+  (v.kind==='video'?'<video class="out" src="'+v.url+'" controls playsinline></video>':'<img class="out" src="'+v.url+'">')+
+  '<p class="mut">'+esc(v.steering)+'</p>'+(v.glb_url?'<a href="'+v.glb_url+'">GLB</a>':'')+'</div>';
+ box.innerHTML='<div class="cmp2">'+cell(a)+cell(b)+'</div>';
+}}
+function renderChips(text){{
+ const chips=$('chips'); chips.innerHTML='';
+ (text||'').split('\\n').filter(l=>l.trim().startsWith('Try:')).slice(0,3).forEach(l=>{{
+  const t=l.trim().slice(4).trim();
+  const c=document.createElement('span'); c.className='chip'; c.textContent=t;
+  c.onclick=()=>{{ $('msg').value=t; send(t,false); }};
+  chips.appendChild(c);
+ }});
+}}
+async function loadVersions(){{
+ if(!sid)return;
+ const d=await (await fetch('/api/iterate/threads/'+sid+'/versions')).json();
+ versions=d.versions||[]; renderVersions();
+}}
+async function loadThread(){{
+ if(!sid)return;
+ log.innerHTML=''; $('chips').innerHTML='';
+ const d=await (await fetch('/api/agent/sessions/'+sid)).json();
+ let lastA='';
+ (d.messages||[]).forEach(m=>{{
+  if(m.role==='user'){{ if(!m.content.startsWith('You are my iteration partner'))addMsg('user',m.content); }}
+  else{{ addMsg('assistant',m.content); lastA=m.content; (m.cards||[]).forEach(addCard); }}
+ }});
+ renderChips(lastA);
+ await loadVersions();
+}}
+async function loadThreads(){{
+ const d=await (await fetch('/api/agent/sessions')).json();
+ const sel=$('thread'); sel.innerHTML='';
+ (d.sessions||[]).filter(s=>s.project==='iterate').forEach(s=>{{
+  const o=document.createElement('option'); o.value=s.id; o.textContent=s.title; sel.appendChild(o)}});
+ if(sid)sel.value=sid; else if(sel.options.length){{sid=sel.value; await loadThread()}}
+}}
+$('thread').onchange=async e=>{{sid=e.target.value; seedText=null; await loadThread()}};
+$('newthread').onclick=async()=>{{
+ const d=await (await fetch('/api/iterate/threads',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{}})}})).json();
+ sid=d.id; seedText=d.seed; seedAttach=null; await loadThreads(); await loadThread();
+ st.textContent='New thread — describe the idea.';
+}};
+async function send(text,consent){{
+ if(!sid)await $('newthread').onclick();
+ lastUser=text;
+ addMsg('user',text); $('chips').innerHTML='';
+ st.innerHTML='<span class="spin">Forge is working…</span>';
+ let attach=seedAttach;
+ const f=$('attach').files[0];
+ if(f){{const fd=new FormData();fd.append('image',f);
+  const ad=await (await fetch('/api/agent/sessions/'+sid+'/attach',{{method:'POST',body:fd}})).json();
+  attach=ad.file; $('attach').value=''}}
+ const full=(seedText?seedText+'\\n\\n':'')+text;
+ const r=await fetch('/api/agent/sessions/'+sid+'/messages',{{method:'POST',headers:{{'Content-Type':'application/json'}},
+  body:JSON.stringify({{text:full,backend:'local',drive_consent:!!consent,attach}})}});
+ seedText=null; seedAttach=null;
+ const reader=r.body.getReader(); const dec=new TextDecoder(); let buf='';
+ const aDiv=addMsg('assistant','');
+ let acc='';
+ while(true){{const {{done,value}}=await reader.read(); if(done)break;
+  buf+=dec.decode(value,{{stream:true}});
+  let i; while((i=buf.indexOf('\\n\\n'))>=0){{const ev=buf.slice(0,i);buf=buf.slice(i+2);
+   if(!ev.startsWith('data:'))continue;
+   try{{const d=JSON.parse(ev.slice(5));
+    if(d.type==='text'){{acc=d.content||acc; aDiv.textContent=acc}}
+    else if(d.type==='delta'){{acc+=d.text; aDiv.textContent=acc}}
+    else if(d.type==='tool_result')addCard(d.card);
+    else if(d.type==='card')addCard(d.card);
+    else if(d.type==='tool_call')st.innerHTML='<span class="spin">Using '+esc(d.name||'tool')+'…</span>';
+    else if(d.type==='progress')st.innerHTML='<span class="spin">'+esc(d.text||'working')+'</span>';
+    else if(d.type==='status')st.innerHTML='<span class="spin">'+esc(d.text||'working')+'…</span>';
+    else if(d.type==='error')aDiv.textContent+='\\n[error: '+d.error+']';
+   }}catch(e){{}}}}}}
+ st.textContent='';
+ renderChips(acc);
+ await loadVersions();
+}}
+$('go').onclick=()=>{{const t=$('msg').value.trim(); if(!t)return; $('msg').value=''; send(t,false)}};
+(async()=>{{
+ const q=new URLSearchParams(location.search);
+ await loadThreads();
+ if(q.get('seed_prompt')||q.get('seed_media')){{
+  const d=await (await fetch('/api/iterate/threads',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{title:'Iterate: '+(q.get('seed_title')||'showcase piece')}})}})).json();
+  sid=d.id; seedText=d.seed+' We start from an existing asset made with '+(q.get('seed_model')||'')+
+   ' using this prompt: "'+(q.get('seed_prompt')||'')+'". First describe what you see in it, judge it, then propose the next version.';
+  await loadThreads(); await loadThread();
+  st.textContent='Seeded from showcase — steer the next version.';
+ }}
+}})();
+</script>"""
+    return page("Iterate", "iterate", body)
 
 
 # ---------------------------------------------------------------- thor agent

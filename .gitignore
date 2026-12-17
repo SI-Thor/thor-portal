@@ -3,3 +3,9 @@ __pycache__/
 .venv/
 *.env
 shots/
+prompt-history.db
+display-state.json
+ff-profile/
+qr/
+shots/
+*.bak-*
