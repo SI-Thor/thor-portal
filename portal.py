@@ -88,6 +88,7 @@ def page(title, active, body):
             ("agent", "/agent", "Agent"), ("image", "/image", "Images"),
             ("video", "/video", "Video"), ("chat", "/chat", "Chat"), ("perception", "/perception", "Perception"),
             ("3d", "/3d", "3D"), ("freefall", "/freefall", "Freefall"), ("display", "/display", "Display"),
+            ("neon-brass", "/neon-brass/", "Neon Brass"),
             ("status", "/status", "Status"),
         ])
     return HTMLResponse(f"""<!doctype html><html><head><meta charset="utf-8">
@@ -2925,6 +2926,22 @@ async def media_agent(sid: str, name: str):
     r = await client.get(f"{AGENT}/media/{sid}/{name}", timeout=30)
     if r.status_code != 200:
         return JSONResponse({"error": "not found"}, status_code=404)
+    return StreamingResponse(iter([r.content]),
+                             media_type=r.headers.get("content-type", "application/octet-stream"))
+
+NEON_BRASS = "http://127.0.0.1:8240"
+
+@app.get("/neon-brass")
+async def neon_brass_root():
+    # Trailing slash matters: the dashboard fetches data.json relative to its URL.
+    from fastapi.responses import RedirectResponse
+    return RedirectResponse("/neon-brass/", status_code=307)
+
+@app.get("/neon-brass/{path:path}")
+async def neon_brass_proxy(path: str):
+    r = await client.get(f"{NEON_BRASS}/{path}", timeout=30)
+    if r.status_code != 200:
+        return JSONResponse({"error": "not found"}, status_code=r.status_code)
     return StreamingResponse(iter([r.content]),
                              media_type=r.headers.get("content-type", "application/octet-stream"))
 
