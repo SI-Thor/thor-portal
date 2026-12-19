@@ -89,6 +89,7 @@ def page(title, active, body):
             ("video", "/video", "Video"), ("chat", "/chat", "Chat"), ("perception", "/perception", "Perception"),
             ("3d", "/3d", "3D"), ("freefall", "/freefall", "Freefall"), ("display", "/display", "Display"),
             ("neon-brass", "/neon-brass/", "Neon Brass"),
+            ("arena", "/arena/", "Thor Arena"),
             ("status", "/status", "Status"),
         ])
     return HTMLResponse(f"""<!doctype html><html><head><meta charset="utf-8">
@@ -2930,6 +2931,24 @@ async def media_agent(sid: str, name: str):
                              media_type=r.headers.get("content-type", "application/octet-stream"))
 
 NEON_BRASS = "http://127.0.0.1:8240"
+
+THOR_ARENA = "http://127.0.0.1:8250"
+
+@app.get("/arena")
+async def arena_root():
+    from fastapi.responses import RedirectResponse
+    return RedirectResponse("/arena/", status_code=307)
+
+@app.api_route("/arena/{path:path}", methods=["GET", "POST"])
+async def arena_proxy(path: str, request: Request):
+    body = await request.body()
+    r = await client.request(request.method, f"{THOR_ARENA}/{path}",
+                             params=dict(request.query_params), content=body,
+                             headers={"content-type": request.headers.get("content-type", "application/json"),
+                                      "authorization": request.headers.get("authorization", "")},
+                             timeout=120)
+    return StreamingResponse(iter([r.content]), status_code=r.status_code,
+                             media_type=r.headers.get("content-type", "application/octet-stream"))
 
 @app.get("/neon-brass")
 async def neon_brass_root():
